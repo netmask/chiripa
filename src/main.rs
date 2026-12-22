@@ -15,12 +15,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use axum::extract::{Query, State};
 use axum::http::{header, StatusCode};
-use axum::response::{Html, IntoResponse, Json};
+use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::get;
 use axum::Router;
 use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
 
-use stats::{extract_pot, generate, next_draw, parse, plan, Draw, Stats, STRATEGIES, WINDOW};
+use stats::{
+    extract_pot, generate, next_draw, parse, plan, tail, Draw, Stats, HISTORIES, STRATEGIES,
+    WINDOW,
+};
 
 const CSV_URL: &str = "https://pronosticos.gob.mx/Documentos/Historicos/Melate.csv";
 const POT_URL: &str = "https://www.loterianacional.gob.mx/";
@@ -33,18 +36,25 @@ const HEAD: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="Chiripa — apuestas del Melate generadas con 8 estrategias estadísticas sobre el histórico oficial. Sitio no oficial, solo entretenimiento: toda combinación tiene la misma probabilidad.">
+<meta name="description" content="Chiripa — apuestas del Melate generadas con 11 estrategias estadísticas sobre el histórico oficial. Sitio no oficial, solo entretenimiento: toda combinación tiene la misma probabilidad.">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🍀</text></svg>">
 </head>
 <body>
 "#;
 const FOOT: &str = "\n</body>\n</html>\n";
 
+/// Stats over one selectable history length.
+#[derive(Clone)]
+struct View {
+    history: usize,
+    stats: Arc<Stats>,
+    json: Arc<str>,
+}
+
 #[derive(Default)]
 struct AppState {
     page: String,
-    stats_json: String,
-    stats: Option<Arc<Stats>>,
+    views: Vec<View>, // one per entry of HISTORIES, whole era first
     next_pot: Option<u64>,
     updated: u64,
     downloads: u32,
@@ -55,6 +65,26 @@ type Shared = Arc<RwLock<AppState>>;
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+}
+
+/// The view named by `?history=`: "all" (default) or a length in HISTORIES.
+/// `Err` holds the response for an unknown length or a server still warming up.
+fn view(
+    state: &Shared,
+    q: &HashMap<String, String>,
+) -> Result<View, (StatusCode, Json<serde_json::Value>)> {
+    let error = |code, msg| Err((code, Json(serde_json::json!({ "error": msg }))));
+    let history = match q.get("history").map(String::as_str) {
+        None | Some("all") => 0,
+        Some(h) => match h.parse() {
+            Ok(h) if h != 0 && HISTORIES.contains(&h) => h,
+            _ => return error(StatusCode::BAD_REQUEST, "unknown history"),
+        },
+    };
+    match state.read().unwrap().views.iter().find(|v| v.history == history) {
+        Some(v) => Ok(v.clone()),
+        None => error(StatusCode::SERVICE_UNAVAILABLE, "warming up"),
+    }
 }
 
 fn stats_json(st: &Stats, draws: &[Draw]) -> String {
@@ -69,6 +99,8 @@ fn stats_json(st: &Stats, draws: &[Draw]) -> String {
         "date": st.date,
         "last": st.last,
         "draws": st.n,
+        "era_draws": draws.len(),
+        "histories": HISTORIES,
         "window": WINDOW,
         "freq": per(&|n| st.freq[n as usize].into()),
         "recent": per(&|n| st.recent[n as usize].into()),
@@ -77,6 +109,15 @@ fn stats_json(st: &Stats, draws: &[Draw]) -> String {
         "pop": per(&|n| Stats::popularity(n).into()),
         "balanced_w": per(&|n| st.balanced_weight(n).into()),
         "best_pair": per(&|n| { let (m, v) = st.best_pair(n); serde_json::json!([m, v]) }),
+        "mean_gap": per(&|n| st.mean_gap(n).into()),
+        "gap_ratio": per(&|n| st.gap_ratio(n).into()),
+        "follow": per(&|n| st.follow[n as usize].into()),
+        "t_den": st.t_den(),
+        "fft_len": st.fft_len,
+        "fft_threshold": st.fft_threshold(),
+        "fft_period": per(&|n| st.fft[n as usize].period.into()),
+        "fft_power": per(&|n| st.fft[n as usize].power.into()),
+        "fft_rate": per(&|n| st.fft[n as usize].rate.into()),
         "sum_lo": st.sum_lo,
         "sum_hi": st.sum_hi,
         "max_gap": st.max_gap,
@@ -97,20 +138,26 @@ fn publish(state: &Shared, csv: &str, downloaded: bool) -> bool {
     if draws.len() < 100 {
         return false;
     }
-    let st = Stats::new(&draws);
+    let views: Vec<View> = HISTORIES
+        .into_iter()
+        .map(|history| {
+            let st = Stats::new(tail(&draws, history));
+            let json = stats_json(&st, &draws).into();
+            View { history, stats: Arc::new(st), json }
+        })
+        .collect();
+    let st = views[0].stats.clone();
     let page = TEMPLATE
         .replace("__LAST_DRAW__", &st.contest.to_string())
         .replace("__LAST_DATE__", &st.date);
-    let json = stats_json(&st, &draws);
     let mut s = state.write().unwrap();
     s.page = format!("{HEAD}{page}{FOOT}");
-    s.stats_json = json;
+    s.views = views;
     s.updated = now();
     if downloaded {
         s.downloads += 1;
     }
     tracing::info!(contest = st.contest, date = %st.date, "page ready");
-    s.stats = Some(Arc::new(st));
     true
 }
 
@@ -208,9 +255,9 @@ async fn index(State(state): State<Shared>) -> Html<String> {
 async fn health(State(state): State<Shared>) -> Json<serde_json::Value> {
     let s = state.read().unwrap();
     let (contest, date) = s
-        .stats
-        .as_ref()
-        .map(|st| (st.contest, st.date.clone()))
+        .views
+        .first()
+        .map(|v| (v.stats.contest, v.stats.date.clone()))
         .unwrap_or_default();
     Json(serde_json::json!({
         "ok": !s.page.is_empty(),
@@ -222,22 +269,27 @@ async fn health(State(state): State<Shared>) -> Json<serde_json::Value> {
     }))
 }
 
-async fn api_stats(State(state): State<Shared>) -> impl IntoResponse {
-    let (body, next_pot) = {
-        let s = state.read().unwrap();
-        (s.stats_json.clone(), s.next_pot)
+async fn api_stats(
+    State(state): State<Shared>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let body = match view(&state, &q) {
+        Ok(v) => v.json,
+        Err(e) => return e.into_response(),
     };
+    let next_pot = state.read().unwrap().next_pot;
     let mut v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
     v["next_pot"] = next_pot.map(Into::into).unwrap_or(serde_json::Value::Null);
-    ([(header::CONTENT_TYPE, "application/json")], v.to_string())
+    ([(header::CONTENT_TYPE, "application/json")], v.to_string()).into_response()
 }
 
 async fn api_tickets(
     State(state): State<Shared>,
     Query(q): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
-    let Some(st) = state.read().unwrap().stats.clone() else {
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error": "warming up"})));
+    let st = match view(&state, &q) {
+        Ok(v) => v.stats,
+        Err(e) => return e,
     };
     let requested: Vec<String> = q
         .get("strategies")
@@ -250,7 +302,7 @@ async fn api_tickets(
     if selection.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "unknown strategies"})));
     }
-    let count: usize = q.get("count").and_then(|v| v.parse().ok()).unwrap_or(8).clamp(1, 12);
+    let count: usize = q.get("count").and_then(|v| v.parse().ok()).unwrap_or(STRATEGIES.len()).clamp(1, 12);
     let k: usize = q.get("k").and_then(|v| v.parse().ok()).unwrap_or(6).clamp(6, 10);
 
     let mut rng = rand::rng();

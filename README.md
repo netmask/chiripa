@@ -6,9 +6,10 @@
 
 Un binario de Rust que descarga el [histórico oficial de resultados](https://pronosticos.gob.mx/Documentos/Historicos/Melate.csv)
 de Lotería Nacional, lo respalda en un bucket de [Tigris](https://www.tigrisdata.com/),
-y sirve una página donde 8 estrategias estadísticas generan apuestas en tu
+y sirve una página donde 11 estrategias estadísticas generan apuestas en tu
 navegador: frecuencias, retrasos, muestreo ponderado, posterior de Dirichlet,
-co-ocurrencia de Markov, y las combinaciones impopulares de Stern & Cover
+co-ocurrencia de Markov, GAP (retraso relativo), cadena de Markov entre sorteos,
+ciclos por FFT, y las combinaciones impopulares de Stern & Cover
 (*"Maximum Entropy and the Lottery"*, JASA 1989). Con las ecuaciones en MathML,
 porque podemos.
 
@@ -32,16 +33,19 @@ chiripa.
 - Si Pronósticos no responde, se queda la última versión buena (o el respaldo
   del bucket).
 - **Toda la matemática vive en Rust** (`src/stats.rs`): frecuencias, retrasos,
-  co-ocurrencias, percentiles, las 8 estrategias y el calendario de sorteos.
+  co-ocurrencias, transiciones, espectros, percentiles, las 11 estrategias y el calendario de sorteos.
   El navegador es un cliente delgado de la API y solo formatea.
 
 ## API
 
 | Endpoint | Qué regresa |
 |---|---|
-| `GET /api/stats` | estadísticas por número, bolsa, próximo sorteo |
-| `GET /api/tickets?strategies=hot,cold&count=8&k=6` | apuestas generadas (k 6–10 = múltiple) |
+| `GET /api/stats?history=512` | estadísticas por número, bolsa, próximo sorteo |
+| `GET /api/tickets?strategies=hot,cold&count=8&k=6&history=512` | apuestas generadas (k 6–10 = múltiple) |
 | `GET /health` | estado del servicio |
+
+`history` limita el cálculo a los últimos 256, 512 o 1024 sorteos; si se omite
+(o vale `all`) usa toda la era.
 
 ## Pruebas
 
@@ -49,10 +53,11 @@ chiripa.
 cargo test
 ```
 
-19 pruebas verifican que los cálculos son reales: fixtures calculados a mano
+Las pruebas verifican que los cálculos son reales: fixtures calculados a mano
 (frecuencias, retrasos, co-ocurrencias y percentiles de un histórico
 sintético), invariantes sobre el CSV real, la combinatoria exacta
-(C(56,6) = 32,468,436), la media del muestreo Gamma, las restricciones de
+(C(56,6) = 32,468,436), la media del muestreo Gamma, la FFT contra la
+transformada directa, las restricciones de
 cada estrategia y la aritmética de calendario (algoritmo de días civiles).
 
 ## Correr local

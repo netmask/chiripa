@@ -447,12 +447,16 @@
       <div class="label">Estrategias</div>
       <div class="chips" id="chips"></div>
     </div>
+    <div>
+      <div class="label">Histórico a considerar</div>
+      <div class="chips" id="history-chips" role="group" aria-label="Histórico a considerar"></div>
+    </div>
     <div class="panel-row">
       <div>
         <div class="label">Apuestas</div>
         <div class="stepper">
           <button type="button" id="minus" aria-label="Menos apuestas">−</button>
-          <output id="count">8</output>
+          <output id="count">11</output>
           <button type="button" id="plus" aria-label="Más apuestas">+</button>
         </div>
       </div>
@@ -493,7 +497,7 @@
     <h2 class="label">Las estrategias</h2>
     <p class="notation">
       Notación:
-      <math><msub><mi>f</mi><mi>n</mi></msub></math> veces que ha salido el número <math><mi>n</mi></math> en la era 6-de-56 ·
+      <math><msub><mi>f</mi><mi>n</mi></msub></math> veces que ha salido el número <math><mi>n</mi></math> en los <math><mi>N</mi></math> sorteos del histórico elegido ·
       <math><msub><mi>r</mi><mi>n</mi></msub></math> sorteos desde su última aparición ·
       <math><msub><mi>C</mi><mrow><mi>a</mi><mo>,</mo><mi>b</mi></mrow></msub></math> veces que <math><mi>a</mi></math> y <math><mi>b</mi></math> han salido juntos ·
       <math><mi>E</mi></math> números ya elegidos ·
@@ -517,25 +521,50 @@
 <script type="module">
 /* All math lives on the server (Rust, src/stats.rs — with tests). This
    script only formats what /api/stats and /api/tickets computed. */
-const D = await (await fetch("/api/stats")).json();
-const N = D.draws;
-const RECENT = D.window;
-const freq = [0, ...D.freq];
-const recentFreq = [0, ...D.recent];
-const gap = [0, ...D.gap];
-const POP = [0, ...D.pop];
-const WBAL = [0, ...D.balanced_w];
-const BEST = [null, ...D.best_pair];
-const HOT6 = D.hot6, COLD6 = D.cold6;
-const SUM_LO = D.sum_lo, SUM_HI = D.sum_hi, MAX_GAP = D.max_gap;
-const F_DEN = D.f_den, R_DEN = D.r_den;
+const HISTORY_OPTIONS = ["all", "1024", "512", "256"];
+let history = "all";
+try {
+  const saved = JSON.parse(localStorage.getItem("chiripa") || "null");
+  if (saved && HISTORY_OPTIONS.includes(saved.history)) history = saved.history;
+} catch (e) { /* almacenamiento no disponible */ }
+
+let D, N, RECENT, freq, recentFreq, gap, POP, WBAL, BEST, HOT6, COLD6, SUM_LO, SUM_HI,
+  MAX_GAP, F_DEN, R_DEN, MEAN_GAP, GAP_RATIO, FOLLOW, FFT_PERIOD, FFT_POWER, FFT_RATE;
+const rankF = {};
+async function loadStats(h) {
+  const res = await fetch(`/api/stats?history=${h}`);
+  if (!res.ok) throw new Error(`stats ${res.status}`);
+  return res.json();
+}
+function applyStats(d) {
+  D = d;
+  N = D.draws;
+  RECENT = D.window;
+  freq = [0, ...D.freq];
+  recentFreq = [0, ...D.recent];
+  gap = [0, ...D.gap];
+  POP = [0, ...D.pop];
+  WBAL = [0, ...D.balanced_w];
+  BEST = [null, ...D.best_pair];
+  HOT6 = D.hot6; COLD6 = D.cold6;
+  SUM_LO = D.sum_lo; SUM_HI = D.sum_hi; MAX_GAP = D.max_gap;
+  F_DEN = D.f_den; R_DEN = D.r_den;
+  MEAN_GAP = [0, ...D.mean_gap];
+  GAP_RATIO = [0, ...D.gap_ratio];
+  FOLLOW = [0, ...D.follow];
+  FFT_PERIOD = [0, ...D.fft_period];
+  FFT_POWER = [0, ...D.fft_power];
+  FFT_RATE = [0, ...D.fft_rate];
+  D.rank.forEach((v, i) => { rankF[i + 1] = v; });
+}
+applyStats(await loadStats(history));
 
 const ALL = Array.from({ length: 56 }, (_, i) => i + 1);
 
 /* Strategy metadata only: generation happens server-side in Rust. */
 const STRATEGIES = [
   { id: "hot", name: "Calientes", det: true,
-    desc: "Los 6 números más frecuentes de toda la era 6-de-56. Determinista: solo cambia cuando hay sorteos nuevos.",
+    desc: "Los 6 números más frecuentes del histórico elegido. Determinista: solo cambia con sorteos nuevos o con otro histórico.",
     math: `<math display="block"><mrow><mi>A</mi><mo>=</mo><msub><mi>argtop</mi><mn>6</mn></msub><mo>&#8289;</mo><msub><mi>f</mi><mi>n</mi></msub></mrow></math>` },
   { id: "cold", name: "Frías", det: true,
     desc: "Los 6 números con más sorteos consecutivos sin salir (mayor retraso). Determinista.",
@@ -545,7 +574,7 @@ const STRATEGIES = [
     math: `<math display="block"><mrow><mi>P</mi><mo>(</mo><mi>n</mi><mo>)</mo><mo>=</mo><mfrac><mrow><msub><mi>f</mi><mi>n</mi></msub><mo>+</mo><mn>1</mn></mrow><mrow><munderover><mo>&#x2211;</mo><mrow><mi>m</mi><mo>=</mo><mn>1</mn></mrow><mn>56</mn></munderover><mo>(</mo><msub><mi>f</mi><mi>m</mi></msub><mo>+</mo><mn>1</mn><mo>)</mo></mrow></mfrac></mrow></math>`,
  },
   { id: "recent", name: "Reciente", det: false,
-    desc: "Igual que Ponderada, pero contando solo los últimos " + RECENT + " sorteos.",
+    desc: () => "Igual que Ponderada, pero contando solo los últimos " + RECENT + " sorteos.",
     math: `<math display="block"><mrow><mi>P</mi><mo>(</mo><mi>n</mi><mo>)</mo><mo>=</mo><mfrac><mrow><msubsup><mi>f</mi><mi>n</mi><mrow><mo>(</mo><mn>250</mn><mo>)</mo></mrow></msubsup><mo>+</mo><mn>1</mn></mrow><mrow><munderover><mo>&#x2211;</mo><mrow><mi>m</mi><mo>=</mo><mn>1</mn></mrow><mn>56</mn></munderover><mo>(</mo><msubsup><mi>f</mi><mi>m</mi><mrow><mo>(</mo><mn>250</mn><mo>)</mo></mrow></msubsup><mo>+</mo><mn>1</mn><mo>)</mo></mrow></mfrac></mrow></math>`,
  },
   { id: "bayes", name: "Bayesiana", det: false,
@@ -553,7 +582,7 @@ const STRATEGIES = [
     math: `<math display="block"><mrow><msub><mi>w</mi><mi>n</mi></msub><mo>&#x223C;</mo><mi>Gamma</mi><mo>(</mo><msub><mi>f</mi><mi>n</mi></msub><mo>+</mo><mn>1</mn><mo>,</mo><mn>1</mn><mo>)</mo><mo>,</mo><mspace width="1em"></mspace><mi>A</mi><mo>=</mo><msub><mi>argtop</mi><mn>6</mn></msub><mo>&#8289;</mo><msub><mi>w</mi><mi>n</mi></msub></mrow></math>`,
  },
   { id: "balanced", name: "Balanceada", det: false,
-    desc: "Muestreo ponderado (frecuencia × retraso) que exige el perfil de un sorteo típico: suma entre " + SUM_LO + " y " + SUM_HI + " (percentiles 15 y 85 del histórico), de 2 a 4 pares y números en ambas mitades del tablero.",
+    desc: () => "Muestreo ponderado (frecuencia × retraso) que exige el perfil de un sorteo típico: suma entre " + SUM_LO + " y " + SUM_HI + " (percentiles 15 y 85 del histórico), de 2 a 4 pares y números en ambas mitades del tablero.",
     math: `<math display="block"><mrow><msub><mi>w</mi><mi>n</mi></msub><mo>=</mo><mo>(</mo><msub><mi>f</mi><mi>n</mi></msub><mo>+</mo><mn>1</mn><mo>)</mo><mrow><mo>(</mo><mn>1</mn><mo>+</mo><mfrac><msub><mi>r</mi><mi>n</mi></msub><mrow><munder><mi>max</mi><mi>m</mi></munder><msub><mi>r</mi><mi>m</mi></msub></mrow></mfrac><mo>)</mo></mrow></mrow></math><math display="block"><mrow><msub><mi>P</mi><mn>15</mn></msub><mo>&#x2264;</mo><munderover><mo>&#x2211;</mo><mrow><mi>i</mi><mo>=</mo><mn>1</mn></mrow><mn>6</mn></munderover><msub><mi>a</mi><mi>i</mi></msub><mo>&#x2264;</mo><msub><mi>P</mi><mn>85</mn></msub><mo>,</mo><mspace width="0.9em"></mspace><mn>2</mn><mo>&#x2264;</mo><mi>pares</mi><mo>&#x2264;</mo><mn>4</mn></mrow></math>`,
  },
   { id: "sterncover", name: "Stern–Cover", det: false,
@@ -564,13 +593,25 @@ const STRATEGIES = [
     desc: "Caminata aleatoria sobre el grafo de co-ocurrencia: la semilla se elige por frecuencia y cada número siguiente, con probabilidad proporcional a cuántas veces ha salido junto con los ya elegidos.",
     math: `<math display="block"><mrow><mi>P</mi><mo>(</mo><mi>n</mi><mo>&#x2223;</mo><mi>E</mi><mo>)</mo><mo>&#x221D;</mo><mn>1</mn><mo>+</mo><munder><mo>&#x2211;</mo><mrow><mi>c</mi><mo>&#x2208;</mo><mi>E</mi></mrow></munder><msub><mi>C</mi><mrow><mi>c</mi><mo>,</mo><mi>n</mi></mrow></msub></mrow></math>`,
  },
+  { id: "gap", name: "GAP", det: false,
+    desc: "Retraso relativo: compara la espera actual de cada número con su propia espera promedio, no con la de los demás. Un peso de 2 significa que lleva el doble de lo habitual sin salir. Ojo: las bolitas no tienen memoria, un número “atrasado” no tiene más probabilidad.",
+    math: `<math display="block"><mrow><msub><mi>w</mi><mi>n</mi></msub><mo>=</mo><mfrac><mrow><msub><mi>r</mi><mi>n</mi></msub><mo>+</mo><mn>1</mn></mrow><msub><mover><mi>g</mi><mo>&#xAF;</mo></mover><mi>n</mi></msub></mfrac><mo>,</mo><mspace width="0.9em"></mspace><msub><mover><mi>g</mi><mo>&#xAF;</mo></mover><mi>n</mi></msub><mo>=</mo><mfrac><mi>N</mi><msub><mi>f</mi><mi>n</mi></msub></mfrac></mrow></math>`,
+ },
+  { id: "transition", name: "Transición", det: false,
+    desc: "Cadena de Markov entre sorteos consecutivos: cuenta qué números han salido justo después de sorteos que contenían alguno de los del último resultado (U). A diferencia de Markov, que mira quién sale junto con quién, aquí importa el orden en el tiempo.",
+    math: `<math display="block"><mrow><mi>P</mi><mo>(</mo><mi>n</mi><mo>&#x2223;</mo><mi>U</mi><mo>)</mo><mo>&#x221D;</mo><mn>1</mn><mo>+</mo><munder><mo>&#x2211;</mo><mrow><mi>u</mi><mo>&#x2208;</mo><mi>U</mi></mrow></munder><msub><mi>T</mi><mrow><mi>u</mi><mo>&#x2192;</mo><mi>n</mi></mrow></msub></mrow></math>`,
+ },
+  { id: "fft", name: "FFT", det: false,
+    desc: () => "Transformada rápida de Fourier sobre las apariciones de cada número en los últimos " + D.fft_len.toLocaleString("es-MX") + " sorteos (L): toma su ciclo más fuerte (k ciclos) y lo proyecta al siguiente sorteo. Siempre hay un ciclo “más fuerte”, aunque sea puro ruido: para llamar la atención, su potencia tendría que superar " + D.fft_threshold.toFixed(1) + ", algo que al azar pasa solo 5% de las veces entre todos los ciclos revisados. Míralo en la métrica FFT de la gráfica.",
+    math: `<math display="block"><mrow><msub><mi>X</mi><mi>n</mi></msub><mo>(</mo><mi>k</mi><mo>)</mo><mo>=</mo><munderover><mo>&#x2211;</mo><mrow><mi>t</mi><mo>=</mo><mn>0</mn></mrow><mrow><mi>L</mi><mo>&#x2212;</mo><mn>1</mn></mrow></munderover><msub><mi>x</mi><mi>n</mi></msub><mo>(</mo><mi>t</mi><mo>)</mo><msup><mi>e</mi><mrow><mo>&#x2212;</mo><mn>2</mn><mi>&#x3C0;</mi><mi>i</mi><mi>k</mi><mi>t</mi><mo>/</mo><mi>L</mi></mrow></msup></mrow></math><math display="block"><mrow><msub><mi>w</mi><mi>n</mi></msub><mo>=</mo><mfrac><mrow><msub><mi>X</mi><mi>n</mi></msub><mo>(</mo><mn>0</mn><mo>)</mo></mrow><mi>L</mi></mfrac><mo>+</mo><mfrac><mn>2</mn><mi>L</mi></mfrac><mi>Re</mi><mo>&#8289;</mo><msub><mi>X</mi><mi>n</mi></msub><mo>(</mo><msup><mi>k</mi><mo>*</mo></msup><mo>)</mo></mrow></math>`,
+ },
 ];
 const BY_ID = {};
 for (const s of STRATEGIES) BY_ID[s.id] = s;
 
 /* ── Estado y persistencia ── */
 let selected = STRATEGIES.map((s) => s.id);
-let count = 8;
+let count = STRATEGIES.length;
 let K = 6; // números por boleto: 6 sencilla, 7-10 múltiple
 let lastTickets = [];
 let selTicket = null;
@@ -581,12 +622,21 @@ try {
       selected = saved.sel.filter((id) => STRATEGIES.some((s) => s.id === id));
       if (!selected.length) selected = STRATEGIES.map((s) => s.id);
     }
+    const known = saved.known || ["hot", "cold", "weighted", "recent", "bayes", "balanced", "sterncover", "markov"];
+    const added = STRATEGIES.map((s) => s.id).filter((id) => !known.includes(id));
+    const hadAll = known.every((id) => selected.includes(id));
     if (saved.count >= 1 && saved.count <= 12) count = saved.count;
+    // Quien tenía todas las estrategias activas recibe también las nuevas.
+    if (added.length && hadAll) {
+      selected = [...new Set([...selected, ...added])];
+      count = Math.max(count, selected.length);
+    }
     if (saved.k >= 6 && saved.k <= 10) K = saved.k;
   }
 } catch (e) { /* almacenamiento no disponible */ }
 function persist() {
-  try { localStorage.setItem("chiripa", JSON.stringify({ sel: selected, count, k: K })); }
+  try { localStorage.setItem("chiripa", JSON.stringify({
+    sel: selected, count, k: K, history, known: STRATEGIES.map((s) => s.id) })); }
   catch (e) { /* sin persistencia */ }
 }
 
@@ -595,7 +645,7 @@ const $ = (id) => document.getElementById(id);
 $("r-concurso").textContent = D.draw;
 $("r-fecha").textContent = D.date;
 $("r-nums").textContent = D.last.map((n) => String(n).padStart(2, "0")).join(" ");
-$("r-total").textContent = N.toLocaleString("es-MX");
+$("r-total").textContent = D.era_draws.toLocaleString("es-MX");
 const WEEKDAYS = ["domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"];
 const pot = D.next_pot ?? D.pot;
 const potLabel = D.next_pot != null ? " (Melate+R+R)" : " (último sorteo)";
@@ -616,20 +666,52 @@ for (const s of STRATEGIES) {
     if (on && selected.length === 1) return; // siempre al menos una
     selected = on ? selected.filter((x) => x !== s.id) : [...selected, s.id];
     b.setAttribute("aria-pressed", String(!on));
-    persist();
-    render();
+    // Con menos apuestas que estrategias, la recién activada no aparecería.
+    setCount(on ? count : Math.max(count, selected.length));
   });
   chipsBox.appendChild(b);
 }
 
+const historyBox = $("history-chips");
+for (const h of HISTORY_OPTIONS) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "chip";
+  b.textContent = h === "all" ? "Toda la era" : `Últimos ${h}`;
+  b.setAttribute("aria-pressed", String(h === history));
+  b.addEventListener("click", () => setHistory(h));
+  historyBox.appendChild(b);
+}
+let wantedHistory = history;
+async function setHistory(h) {
+  wantedHistory = h;
+  let d;
+  try { d = await loadStats(h); }
+  catch (e) { return; } // sin servidor: se queda lo que hay en pantalla
+  if (wantedHistory !== h) return; // ya se pidió otro
+  history = h;
+  applyStats(d);
+  historyBox.querySelectorAll(".chip").forEach((c, i) =>
+    c.setAttribute("aria-pressed", String(HISTORY_OPTIONS[i] === h)));
+  persist();
+  updateDescs();
+  render();
+}
+
 const legend = $("legend");
+const descOf = (s) => (typeof s.desc === "function" ? s.desc() : s.desc);
+function updateDescs() {
+  legend.querySelectorAll(".method > p").forEach((p, i) => {
+    p.textContent = descOf(STRATEGIES[i]);
+  });
+}
 for (const s of STRATEGIES) {
   const card = document.createElement("article");
   card.className = "method";
   const h = document.createElement("h3");
   h.textContent = s.name;
   const p = document.createElement("p");
-  p.textContent = s.desc;
+  p.textContent = descOf(s);
   const eq = document.createElement("div");
   eq.className = "eq";
   eq.innerHTML = s.math;
@@ -655,6 +737,15 @@ const METRICS = [
   { id: "gap", label: "Retraso", axis: "sorteos sin salir",
     val: (n) => gap[n], fmt: (v) => String(Math.round(v)),
     exp: 56 / 6, expLabel: "media teórica 9.3" },
+  { id: "ratio", label: "GAP", axis: "espera actual ÷ espera promedio del número",
+    val: (n) => GAP_RATIO[n], fmt: (v) => v.toFixed(1) + "×",
+    exp: 1, expLabel: "su promedio" },
+  { id: "follow", label: "Transición", axis: "veces que salió tras los números del último sorteo",
+    val: (n) => FOLLOW[n], fmt: (v) => String(Math.round(v)),
+    get exp() { return (D.t_den - 56) / 56; }, expLabel: "promedio" },
+  { id: "fft", label: "FFT", axis: "potencia del ciclo más fuerte (1 = ruido medio)",
+    val: (n) => FFT_POWER[n], fmt: (v) => v.toFixed(1),
+    get exp() { return D.fft_threshold; }, expLabel: "abajo de la línea: compatible con azar" },
 ];
 let metric = METRICS[0];
 const metricBox = $("metric-chips");
@@ -716,7 +807,7 @@ function drawChart() {
     r.addEventListener("mouseenter", () => {
       document.getElementById("bar-" + n).setAttribute("stroke", "var(--ink)");
       tip.style.display = "block";
-      tip.innerHTML = `<b>Nº ${String(n).padStart(2, "0")}</b> · f ${freq[n]} (${(100 * freq[n] / N).toFixed(1)}%) · últimos 250: ${recentFreq[n]} · retraso ${gap[n]}`;
+      tip.innerHTML = `<b>Nº ${String(n).padStart(2, "0")}</b> · f ${freq[n]} (${(100 * freq[n] / N).toFixed(1)}%) · últimos 250: ${recentFreq[n]} · retraso ${gap[n]} (${GAP_RATIO[n].toFixed(1)}×) · ciclo ${FFT_PERIOD[n].toFixed(1)} sorteos`;
     });
     r.addEventListener("mousemove", (e) => {
       const cb = $("chart-box").getBoundingClientRect();
@@ -781,12 +872,23 @@ function valsFor(s, n) {
         M.sub(M.i("C"), `<mrow>${M.n(n)}<mo>,</mo><mi>m</mi></mrow>`), M.o("="),
         M.sub(M.i("C"), `<mrow>${M.n(n)}<mo>,</mo>${M.n(best)}</mrow>`), M.o("="), M.n(bv));
     }
+    case "gap":
+      return M.row(M.sub(M.i("w"), M.n(n)), M.o("="),
+        M.frac(`<mrow>${M.n(rn)}<mo>+</mo><mn>1</mn></mrow>`, M.n(MEAN_GAP[n].toFixed(1))),
+        M.o("="), M.n(GAP_RATIO[n].toFixed(2)));
+    case "transition":
+      return M.row(M.i("U"), M.o("="), M.set(D.last), M.o(","), M.sp,
+        M.i("P"), M.o("("), M.n(n), M.o(")"), M.o("="),
+        M.frac(M.n(FOLLOW[n] + 1), M.n(D.t_den)), M.o("="),
+        M.n((100 * (FOLLOW[n] + 1) / D.t_den).toFixed(2)), M.o("%"));
+    case "fft":
+      return M.row(M.frac(M.i("L"), `<msup>${M.i("k")}<mo>*</mo></msup>`), M.o("="),
+        M.n(FFT_PERIOD[n].toFixed(1)), M.i("sorteos"), M.o(","), M.sp,
+        M.i("potencia"), M.o("="), M.n(FFT_POWER[n].toFixed(1)), M.o(","), M.sp,
+        M.sub(M.i("w"), M.n(n)), M.o("="), M.n(FFT_RATE[n].toFixed(3)));
   }
   return "";
 }
-const rankF = {};
-D.rank.forEach((v, i) => { rankF[i + 1] = v; });
-
 /* Compact value of strategy s evaluated at number n of a ticket. */
 function valNum(s, n, ticket) {
   switch (s.id) {
@@ -798,6 +900,9 @@ function valNum(s, n, ticket) {
     case "balanced": return `w=${WBAL[n].toFixed(0)}`;
     case "sterncover": return `w=${(1 / (POP[n] * POP[n])).toFixed(2)}`;
     case "markov": return `ΣC=${ticket.cs[ticket.nums.indexOf(n)]}`;
+    case "gap": return `w=${GAP_RATIO[n].toFixed(2)}`;
+    case "transition": return `ΣT=${FOLLOW[n]}`;
+    case "fft": return `w=${FFT_RATE[n].toFixed(3)}`;
   }
   return "";
 }
@@ -854,14 +959,17 @@ $("k-minus").addEventListener("click", () => setK(K - 1));
 $("k-plus").addEventListener("click", () => setK(K + 1));
 kNota();
 
+let renderSeq = 0;
 async function render() {
+  const seq = ++renderSeq;
   let data;
   try {
-    const params = new URLSearchParams({ strategies: selected.join(","), count, k: K });
+    const params = new URLSearchParams({ strategies: selected.join(","), count, k: K, history });
     data = await (await fetch(`/api/tickets?${params}`)).json();
   } catch (e) {
     return; // server unavailable: keep whatever is on screen
   }
+  if (seq !== renderSeq) return; // hay una petición más nueva
   const box = $("tickets");
   box.textContent = "";
   selTicket = null;
